@@ -286,6 +286,17 @@ impl RendererSurfaceState {
         self.damage.snapshot()
     }
 
+    /// Discards the tracked damage and advances the commit counter, so the next
+    /// render treats the whole buffer as damaged even though no client commit
+    /// carried any damage.
+    ///
+    /// Use this when compositor-side state changes how the surface's existing
+    /// pixels are interpreted, for example when a color-management image
+    /// description moves the surface to a different conversion path.
+    pub fn reset_damage(&mut self) {
+        self.damage.reset();
+    }
+
     /// Returns the logical size of the current attached buffer
     pub fn buffer_size(&self) -> Option<Size<i32, Logical>> {
         self.buffer_dimensions
