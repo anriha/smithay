@@ -42,11 +42,11 @@ use profiler::SpanLocation;
 
 use self::version::GlVersion;
 
+use super::element::Id;
 use super::{
     Bind, Blit, BlitFrame, Color32F, ContextId, DebugFlags, ExportMem, Frame, ImportDma, ImportMem,
     Offscreen, Renderer, RendererSuper, Texture, TextureFilter, TextureMapping, sync::SyncPoint,
 };
-use super::element::Id;
 use crate::{
     backend::{
         allocator::{
@@ -2733,6 +2733,11 @@ impl GlesFrame<'_, '_> {
             return Ok(());
         }
 
+        // A solid draw consumes the announced element too. Otherwise an element
+        // that ends in a solid fill would leave its id behind for the next draw
+        // that does not announce one, such as a direct texture blit.
+        self.current_element = None;
+
         let color = match &self.renderer.solid_color_transform {
             Some(transform) => transform(color),
             None => color,
@@ -2881,6 +2886,13 @@ impl GlesFrame<'_, '_> {
         program: Option<&GlesTexProgram>,
         additional_uniforms: &[Uniform<'_>],
     ) -> Result<(), GlesError> {
+        // `render_texture` consumes the announced element, but the damage split
+        // below can make up to two draw calls for the same element. Remember
+        // the id and re-announce it for each draw; taking it before any early
+        // return also keeps an element that draws nothing from leaving the id
+        // behind for the next element.
+        let announced = self.current_element.take();
+
         let mut mat = Mat3::IDENTITY;
 
         // dest position and scale
@@ -2899,7 +2911,11 @@ impl GlesFrame<'_, '_> {
             tex_mat = Mat3::from_cols_array(&[1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0]) * tex_mat;
         }
 
+        // Re-announce the element for every draw so the opaque part does not fall
+        // back to the frame's texture program override instead of the element's
+        // own program (the already-encoded copy or a per-element conversion).
         let render_texture = |renderer: &mut Self, damage: &[Rectangle<i32, Physical>]| {
+            renderer.current_element = announced.clone();
             let instances = damage.iter().flat_map(|rect| {
                 let dest_size = dest.size;
 
@@ -3019,6 +3035,13 @@ impl GlesFrame<'_, '_> {
         program: Option<&GlesTexProgram>,
         additional_uniforms: &[Uniform<'_>],
     ) -> Result<(), GlesError> {
+        // The announced element may be already in the target encoding, in which
+        // case the conversion program must not touch it. Taken rather than read so
+        // an element that does not announce itself cannot inherit the previous one,
+        // and taken before any early return so a draw that produces no vertices
+        // cannot leave the id behind for the next element.
+        let announced = self.current_element.take();
+
         // prepare the vertices
         self.renderer.vertices.clear();
         let damage_len = if let Some(instances) = instances {
@@ -3066,10 +3089,6 @@ impl GlesFrame<'_, '_> {
         } else {
             ffi::TEXTURE_2D
         };
-        // The announced element may be already in the target encoding, in which
-        // case the conversion program must not touch it. Taken rather than read so
-        // an element that does not announce itself cannot inherit the previous one.
-        let announced = self.current_element.take();
         let already_encoded = announced
             .as_ref()
             .is_some_and(|id| self.already_encoded_elements.iter().any(|known| known == id));
@@ -3770,6 +3789,162 @@ mod context_activation_tests {
         renderer.cleanup_texture_cache().unwrap();
         renderer.egl_context().unbind().unwrap();
         assert!(!renderer.egl_context().is_current());
+    }
+
+    /// Compiles a texture program that writes one grey value for every pixel,
+    /// so the program that produced a pixel can be read from its brightness.
+    fn constant_color_program(renderer: &mut GlesRenderer, value: f32) -> GlesTexProgram {
+        let source = format!(
+            "#version 100\n\
+             //_DEFINES_\n\
+             precision highp float;\n\
+             uniform sampler2D tex;\n\
+             uniform float alpha;\n\
+             varying vec2 v_coords;\n\
+             void main() {{ gl_FragColor = vec4({value}, {value}, {value}, 1.0); }}"
+        );
+        renderer.compile_custom_texture_shader(source, &[]).unwrap()
+    }
+
+    /// Draws a uniform grey texture through `render_texture_from_to` with a
+    /// rectangle of damage that covers both the opaque interior and the
+    /// translucent border of its declared opaque region.
+    fn draw_split_damage(renderer: &mut GlesRenderer, element: Id) -> Vec<u8> {
+        let mut data = vec![0u8; 16 * 16 * 4];
+        for pixel in data.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[200, 200, 200, 255]);
+        }
+        let texture = renderer
+            .import_memory(&data, Fourcc::Abgr8888, Size::from((16, 16)), false)
+            .unwrap();
+        let mut buffer: GlesRenderbuffer = renderer
+            .create_buffer(Fourcc::Abgr8888, Size::from((16, 16)))
+            .unwrap();
+        let mut framebuffer = renderer.bind(&mut buffer).unwrap();
+        let mut frame = renderer
+            .render(&mut framebuffer, Size::from((16, 16)), Transform::Normal)
+            .unwrap();
+        let dst: Rectangle<i32, Physical> = Rectangle::from_size(Size::from((16, 16)));
+        let src: Rectangle<f64, BufferCoord> = Rectangle::from_size(Size::from((16.0, 16.0)));
+        let opaque: Rectangle<i32, Physical> = Rectangle::new((4, 4).into(), (8, 8).into());
+
+        frame.clear(Color32F::new(0.0, 0.0, 0.0, 1.0), &[dst]).unwrap();
+        frame.begin_element(element);
+        frame
+            .render_texture_from_to(
+                &texture,
+                src,
+                dst,
+                &[dst],
+                &[opaque],
+                Transform::Normal,
+                1.0,
+                None,
+                &[],
+            )
+            .unwrap();
+        let _ = frame.finish().unwrap();
+
+        let mapping = renderer
+            .copy_framebuffer(
+                &framebuffer,
+                Rectangle::from_size(Size::from((16, 16))),
+                Fourcc::Abgr8888,
+            )
+            .unwrap();
+        renderer.map_texture(&mapping).unwrap().to_vec()
+    }
+
+    #[test]
+    fn split_damage_uses_the_announced_element_program() {
+        let mut renderer = test_renderer();
+        let element = Id::new();
+        let override_program = constant_color_program(&mut renderer, 0.2);
+        renderer.set_default_tex_program_override(Some((override_program, Vec::new())));
+        renderer.set_already_encoded_elements(vec![element.clone()]);
+
+        let pixels = draw_split_damage(&mut renderer, element);
+
+        for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let darkest = *pixel.iter().min().unwrap();
+            assert!(
+                darkest >= 190,
+                "pixel {index} used the frame override instead of the element's copy program: {pixel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_damage_uses_the_element_tex_program() {
+        let mut renderer = test_renderer();
+        let element = Id::new();
+        let frame_program = constant_color_program(&mut renderer, 0.2);
+        let element_program = constant_color_program(&mut renderer, 0.4);
+        renderer.set_default_tex_program_override(Some((frame_program, Vec::new())));
+        renderer.set_element_tex_programs(vec![(element.clone(), element_program)]);
+
+        let pixels = draw_split_damage(&mut renderer, element);
+
+        for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let darkest = *pixel.iter().min().unwrap();
+            assert!(
+                (95..=110).contains(&darkest),
+                "pixel {index} used the frame override instead of the element program: {pixel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_solid_draw_consumes_the_announced_element() {
+        let mut renderer = test_renderer();
+        let element = Id::new();
+        let frame_program = constant_color_program(&mut renderer, 0.2);
+        renderer.set_default_tex_program_override(Some((frame_program, Vec::new())));
+        renderer.set_already_encoded_elements(vec![element.clone()]);
+
+        let mut data = vec![0u8; 16 * 16 * 4];
+        for pixel in data.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[200, 200, 200, 255]);
+        }
+        let texture = renderer
+            .import_memory(&data, Fourcc::Abgr8888, Size::from((16, 16)), false)
+            .unwrap();
+        let mut buffer: GlesRenderbuffer = renderer
+            .create_buffer(Fourcc::Abgr8888, Size::from((16, 16)))
+            .unwrap();
+        let mut framebuffer = renderer.bind(&mut buffer).unwrap();
+        let mut frame = renderer
+            .render(&mut framebuffer, Size::from((16, 16)), Transform::Normal)
+            .unwrap();
+        let dst: Rectangle<i32, Physical> = Rectangle::from_size(Size::from((16, 16)));
+        let src: Rectangle<f64, BufferCoord> = Rectangle::from_size(Size::from((16.0, 16.0)));
+
+        frame.begin_element(element);
+        frame
+            .draw_solid(dst, &[dst], Color32F::new(0.8, 0.8, 0.8, 1.0))
+            .unwrap();
+        // Deliberately no `begin_element`: this draw must not inherit the solid
+        // element's id and be treated as already encoded.
+        frame
+            .render_texture_from_to(&texture, src, dst, &[dst], &[], Transform::Normal, 1.0, None, &[])
+            .unwrap();
+        let _ = frame.finish().unwrap();
+
+        let mapping = renderer
+            .copy_framebuffer(
+                &framebuffer,
+                Rectangle::from_size(Size::from((16, 16))),
+                Fourcc::Abgr8888,
+            )
+            .unwrap();
+        let pixels = renderer.map_texture(&mapping).unwrap();
+        for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let darkest = *pixel.iter().min().unwrap();
+            assert!(
+                darkest <= 60,
+                "pixel {index} inherited the solid element's id instead of using the frame override: {pixel:?}"
+            );
+        }
     }
 
     #[test]
